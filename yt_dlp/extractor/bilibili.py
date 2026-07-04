@@ -723,8 +723,17 @@ class BiliBiliIE(BilibiliBaseIE):
     def _real_extract(self, url):
         video_id, prefix = self._match_valid_url(url).group('id', 'prefix')
         headers = self.geo_verification_headers()
-        webpage, urlh = self._download_webpage_handle(url, video_id, headers=headers)
-        if not self._match_valid_url(urlh.url):
+        try:
+            webpage, urlh = self._download_webpage_handle(url, video_id, headers=headers)
+        except ExtractorError as e:
+            # 412 is served by risk control to unrecognized clients; the API is not always
+            # subject to the same restrictions, so fall back to API-only extraction
+            if not (isinstance(e.cause, HTTPError) and e.cause.status == 412):
+                raise
+            self.report_warning(
+                'Webpage download was blocked by risk control (HTTP Error 412); falling back to API')
+            webpage, urlh = None, None
+        if urlh and not self._match_valid_url(urlh.url):
             return self.url_result(urlh.url)
 
         headers.update({
@@ -732,9 +741,10 @@ class BiliBiliIE(BilibiliBaseIE):
             'Origin': 'https://www.bilibili.com',
         })
 
-        initial_state = self._search_json(r'window\.__INITIAL_STATE__\s*=', webpage, 'initial state', video_id, default=None)
+        initial_state = webpage and self._search_json(
+            r'window\.__INITIAL_STATE__\s*=', webpage, 'initial state', video_id, default=None)
         if not initial_state:
-            if self._search_json(r'\bwindow\._riskdata_\s*=', webpage, 'risk', video_id, default={}).get('v_voucher'):
+            if webpage and self._search_json(r'\bwindow\._riskdata_\s*=', webpage, 'risk', video_id, default={}).get('v_voucher'):
                 raise ExtractorError('You have exceeded the rate limit. Try again later', expected=True)
             query = {'platform': 'web'}
             prefix = prefix.upper()
@@ -744,12 +754,19 @@ class BiliBiliIE(BilibiliBaseIE):
                 query['aid'] = video_id
             detail = self._download_json(
                 'https://api.bilibili.com/x/web-interface/wbi/view/detail', video_id,
-                note='Downloading redirection URL', errnote='Failed to download redirection URL',
+                note='Downloading video info', errnote='Failed to download video info',
                 query=self._sign_wbi(query, video_id), headers=headers)
             new_url = traverse_obj(detail, ('data', 'View', 'redirect_url', {url_or_none}))
             if new_url and BiliBiliBangumiIE.suitable(new_url):
                 return self.url_result(new_url, BiliBiliBangumiIE)
-            raise ExtractorError('Unable to extract initial state')
+            if not traverse_obj(detail, ('data', 'View', 'cid', {int_or_none})):
+                raise ExtractorError('Unable to extract initial state')
+            # data.View is the same shape as the webpage's initial_state.videoData
+            initial_state = {
+                'videoData': detail['data']['View'],
+                'upData': traverse_obj(detail, ('data', 'Card', 'card', {dict})) or {},
+                'tags': traverse_obj(detail, ('data', 'Tags', ..., {dict})),
+            }
 
         if traverse_obj(initial_state, ('error', 'trueCode')) == -403:
             self.raise_login_required()
@@ -826,7 +843,7 @@ class BiliBiliIE(BilibiliBaseIE):
                 duration=traverse_obj(initial_state, ('videoData', 'duration', {int_or_none})),
                 __post_extractor=self.extract_comments(aid))
 
-        play_info = traverse_obj(
+        play_info = webpage and traverse_obj(
             self._search_json(r'window\.__playinfo__\s*=', webpage, 'play info', video_id, default=None),
             ('data', {dict}))
         if not self.is_logged_in or not play_info:
